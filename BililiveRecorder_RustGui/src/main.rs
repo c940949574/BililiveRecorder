@@ -1263,7 +1263,14 @@ impl eframe::App for App {
             });
         });
 
-        ctx.request_repaint_after(Duration::from_millis(300));
+        // 有房间在录制就按 ~60fps 连续刷新：X 轴随时间滑动，折线才是顺的；
+        // 全空闲时降到 4fps，别白烧 CPU
+        let any_rec = self.rooms.iter().any(|r| r.recording);
+        ctx.request_repaint_after(if any_rec {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(250)
+        });
     }
 }
 
@@ -1395,6 +1402,93 @@ fn card_ghost_btn(ui: &mut egui::Ui, text: &str, w: f32, size: f32, th: &Theme, 
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+/// 末端趋势外推：按最后两点的斜率把序列延到 x1，补掉 60fps 滑动与 1s 采样之间的空隙。
+/// 直接横着延会拖出一条明显的水平红线，按斜率接才像曲线自己走到边上。
+fn extrapolate(seq: &mut Vec<(f64, f64)>, x1: f64) {
+    let Some(&(lt, lv)) = seq.last() else {
+        return;
+    };
+    let gap = x1 - lt;
+    if !(gap > 0.02 && gap < 3.0) {
+        return;
+    }
+    let slope = if seq.len() >= 2 {
+        let (t0, v0) = seq[seq.len() - 2];
+        if lt - t0 > 0.01 {
+            ((lv - v0) / (lt - t0)).clamp(-3.0, 3.0)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    seq.push((lt + gap * 0.5, (lv + slope * gap * 0.5).max(0.0)));
+    seq.push((x1, (lv + slope * gap).max(0.0)));
+}
+
+/// 末端淡出尾巴：把最后一点按斜率延到右边界，但透明度一路降到 0。
+/// 这样 60fps 滑动时末端不会和右边界之间留一条空档，也不会出现一条明亮的假平线。
+fn fading_tail(
+    seq: &[(f64, f64)],
+    x1: f64,
+    color: egui::Color32,
+    width: f32,
+    map: &dyn Fn(f64, f64) -> egui::Pos2,
+    painter: &egui::Painter,
+) {
+    let Some(&(lt, lv)) = seq.last() else {
+        return;
+    };
+    let gap = x1 - lt;
+    if !(gap > 0.02 && gap < 3.0) {
+        return;
+    }
+    let slope = if seq.len() >= 2 {
+        let (t0, v0) = seq[seq.len() - 2];
+        if lt - t0 > 0.01 {
+            ((lv - v0) / (lt - t0)).clamp(-3.0, 3.0)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let [r, g, b, _] = color.to_array();
+    const STEPS: usize = 6;
+    for i in 0..STEPS {
+        let f0 = i as f64 / STEPS as f64;
+        let f1 = (i + 1) as f64 / STEPS as f64;
+        // 从 60% 不透明度一路衰减到 0
+        let alpha = ((1.0 - (f0 + f1) * 0.5) * 0.6 * 255.0) as u8;
+        let p0 = map(lt + gap * f0, (lv + slope * gap * f0).max(0.0));
+        let p1 = map(lt + gap * f1, (lv + slope * gap * f1).max(0.0));
+        painter.line_segment(
+            [p0, p1],
+            egui::Stroke::new(width, egui::Color32::from_rgba_unmultiplied(r, g, b, alpha)),
+        );
+    }
+}
+
+/// Chaikin 切角平滑：折线变圆润，且不会像 Catmull-Rom 那样过冲出峰
+fn chaikin(pts: &[(f64, f64)], iters: usize) -> Vec<(f64, f64)> {
+    let mut cur = pts.to_vec();
+    for _ in 0..iters {
+        if cur.len() < 3 {
+            break;
+        }
+        let mut next: Vec<(f64, f64)> = Vec::with_capacity(cur.len() * 2);
+        next.push(cur[0]);
+        for w in cur.windows(2) {
+            let (p, q) = (w[0], w[1]);
+            next.push((p.0 * 0.75 + q.0 * 0.25, p.1 * 0.75 + q.1 * 0.25));
+            next.push((p.0 * 0.25 + q.0 * 0.75, p.1 * 0.25 + q.1 * 0.75));
+        }
+        next.push(cur[cur.len() - 1]);
+        cur = next;
+    }
+    cur
 }
 
 /// 当前 Unix 时间（秒，带小数）
@@ -1612,11 +1706,15 @@ impl App {
                             .color(self.th.muted),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Max), |ui| {
-                        ui.label(egui::RichText::new(format!("MA{}", self.cfg.ma_long)).size(10.5).color(self.th.muted));
-                        ui.label(egui::RichText::new("━").size(10.5).color(self.th.long));
-                        ui.add_space(8.0);
-                        ui.label(egui::RichText::new("码率").size(10.5).color(self.th.muted));
-                        ui.label(egui::RichText::new("━").size(10.5).color(self.th.up));
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        ui.label(egui::RichText::new(format!("MA{}", self.cfg.ma_long)).size(10.0).color(self.th.muted));
+                        ui.label(egui::RichText::new("━").size(10.0).color(self.th.long));
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(format!("MA{}", self.cfg.ma_short)).size(10.0).color(self.th.muted));
+                        ui.label(egui::RichText::new("━").size(10.0).color(self.th.short));
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new("码率").size(10.0).color(self.th.muted));
+                        ui.label(egui::RichText::new("━").size(10.0).color(self.th.up));
                     });
                 },
             );
@@ -1720,10 +1818,16 @@ impl App {
                 th.muted,
             );
         }
-        // 纵向网格 + 时间刻度
+        // 纵向网格：中间 4 条照旧，最左、最右这两根边线不画（它会贴着裁剪边界，
+        // 和面积右端叠在一起像一条描边），时间刻度仍然 6 个
         for i in 0..=5 {
             let x = plot.left() + plot.width() * i as f32 / 5.0;
-            painter.line_segment([egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())], grid);
+            if i != 0 && i != 5 {
+                painter.line_segment(
+                    [egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
+                    grid,
+                );
+            }
             let t = x0 + (x1 - x0) * i as f64 / 5.0;
             let align = if i == 0 {
                 egui::Align2::LEFT_TOP
@@ -1747,43 +1851,83 @@ impl App {
             egui::pos2(plot.left() + fx * plot.width(), plot.bottom() - fy * plot.height())
         };
 
-        let pts: Vec<(f64, f64)> = s
-            .samples()
-            .filter(|x| x.time >= x0)
-            .map(|x| (x.time, x.mbps))
+        // 样本全集：均线要用窗口外的历史才能从左边一直画到头，不能只取窗口内的点
+        let all: Vec<(f64, f64)> = s.samples().map(|x| (x.time, x.mbps)).collect();
+
+        // 左边界外多留两秒：曲线从窗口左侧自然滑入，而不是到点就整段断掉
+        let mut pts: Vec<(f64, f64)> = all
+            .iter()
+            .copied()
+            .filter(|p| p.0 >= x0 - 2.0 && p.1.is_finite())
             .collect();
+        // 面积单独一份：右端只水平补到边界（不按斜率抬升），否则会沿边缘拖出一条竖直窄条
+        let mut fill_pts = pts.clone();
+        if recording {
+            if let Some(&(lt, lv)) = pts.last() {
+                let gap = x1 - lt;
+                if gap > 0.02 && gap < 3.0 {
+                    fill_pts.push((x1, lv));
+                }
+            }
+        }
 
         if recording && pts.len() >= 2 {
-            // 面积：逐段四边形填，避免非凸多边形填充出错
-            for w in pts.windows(2) {
+            // 切角平滑：每帧 X 轴都在滑动，折线必须是圆润的，否则看着一顿一顿
+            let filled: Vec<egui::Pos2> =
+                chaikin(&fill_pts, 2).iter().map(|&(t, v)| map(t, v)).collect();
+            // 面积：逐段四边形填，避免非凸多边形填充出错。
+            // 两端各做一段透明度渐隐，否则色块垂直收口的那条边（尤其贴着最右侧时）
+            // 会形成一条明显的竖线，看着像图表被框了一道边
+            let base_l = plot.bottom();
+            let fade_w = 14.0f32;
+            let [ar, ag, ab, aa] = th.area.to_array();
+            for w in filled.windows(2) {
+                let cx = (w[0].x + w[1].x) * 0.5;
+                let k = (((cx - plot.left()) / fade_w).min((plot.right() - cx) / fade_w))
+                    .clamp(0.0, 1.0);
+                if k <= 0.0 {
+                    continue;
+                }
                 let quad = vec![
-                    map(w[0].0, 0.0),
-                    map(w[0].0, w[0].1),
-                    map(w[1].0, w[1].1),
-                    map(w[1].0, 0.0),
+                    egui::pos2(w[0].x, base_l),
+                    w[0],
+                    w[1],
+                    egui::pos2(w[1].x, base_l),
                 ];
-                painter.add(egui::Shape::convex_polygon(quad, th.area, egui::Stroke::NONE));
+                let fill =
+                    egui::Color32::from_rgba_unmultiplied(ar, ag, ab, (aa as f32 * k) as u8);
+                painter.add(egui::Shape::convex_polygon(quad, fill, egui::Stroke::NONE));
             }
-            let line: Vec<egui::Pos2> = pts.iter().map(|&(t, v)| map(t, v)).collect();
+            // 主线只画真实采样点，末端那一小截用淡出补到边界，不留一条假的红线
+            let line: Vec<egui::Pos2> = chaikin(&pts, 2).iter().map(|&(t, v)| map(t, v)).collect();
             painter.add(egui::Shape::line(line, egui::Stroke::new(1.8, th.up)));
+            fading_tail(&pts, x1, th.up, 1.8, &map, &painter);
 
-            // 均线
+            // 均线：用全量样本算滑动均值（前面补上窗口外的历史，左边才不会空一段），
+            // 再裁到窗口内；末端同样淡出到边界，两条线从左边一直贯穿到右边
             for (window, color) in [(ma_short, th.short), (ma_long, th.long)] {
-                if window == 0 || pts.len() < window {
+                if window == 0 || all.len() < window {
                     continue;
                 }
                 let mut sum = 0.0;
-                let mut out: Vec<egui::Pos2> = Vec::with_capacity(pts.len());
-                for i in 0..pts.len() {
-                    sum += pts[i].1;
+                let mut out: Vec<(f64, f64)> = Vec::with_capacity(all.len());
+                for i in 0..all.len() {
+                    sum += all[i].1;
                     if i >= window {
-                        sum -= pts[i - window].1;
+                        sum -= all[i - window].1;
                     }
                     if i + 1 >= window {
-                        out.push(map(pts[i].0, sum / window as f64));
+                        out.push((all[i].0, sum / window as f64));
                     }
                 }
-                painter.add(egui::Shape::line(out, egui::Stroke::new(1.1, color)));
+                out.retain(|p| p.0 >= x0 - 2.0);
+                if out.len() < 2 {
+                    continue;
+                }
+                let line: Vec<egui::Pos2> =
+                    chaikin(&out, 2).iter().map(|&(t, v)| map(t, v)).collect();
+                painter.add(egui::Shape::line(line, egui::Stroke::new(1.1, color)));
+                fading_tail(&out, x1, color, 1.1, &map, &painter);
             }
         } else {
             painter.line_segment(
