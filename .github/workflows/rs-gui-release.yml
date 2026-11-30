@@ -65,7 +65,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $out = Join-Path $env:RUNNER_TEMP 'out'
-          pwsh -NoProfile -File BililiveRecorder_RustGui/tools/package.ps1 -OutDir $out
+          & "$env:GITHUB_WORKSPACE/BililiveRecorder_RustGui/tools/package.ps1" -OutDir $out
           Get-ChildItem $out -File | ForEach-Object { '{0}  {1:N1} MB' -f $_.Name, ($_.Length / 1MB) }
           $zip = (Get-ChildItem $out -Filter '*.zip' -File | Select-Object -First 1).FullName
           if (-not $zip) { throw '打包脚本没有产出 zip' }
