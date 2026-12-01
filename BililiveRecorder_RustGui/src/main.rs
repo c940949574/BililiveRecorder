@@ -1224,18 +1224,20 @@ impl eframe::App for App {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let rooms = self.visible_rooms();
                 // 自适应网格：按可用宽度决定列数（每格最小 360px，最多 4 列）。
-                // 用 Grid 而不是手动 horizontal 排布，保证同行卡片顶部对齐。
+                // 逐行用 horizontal 排布，不用 egui::Grid——Grid 在这个场景下会把首行
+                // 让出来当空行，导致工具栏和第一行卡片之间空出一整行高度。
                 let avail = ui.available_width();
                 let gap = 10.0;
                 let min_card = 360.0;
                 let cols = ((avail / min_card).floor() as usize).clamp(1, 4);
                 let col_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).max(240.0);
-                egui::Grid::new("room_grid")
-                    .num_columns(cols)
-                    .min_col_width(col_w)
-                    .spacing(egui::vec2(gap, 6.0))
-                    .show(ui, |ui| {
-                        for (i, room) in rooms.iter().enumerate() {
+                for (row_i, chunk) in rooms.chunks(cols).enumerate() {
+                    if row_i > 0 {
+                        ui.add_space(6.0);
+                    }
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for room in chunk {
                             ui.allocate_ui_with_layout(
                                 egui::vec2(col_w, 0.0),
                                 egui::Layout::top_down(egui::Align::Min),
@@ -1246,12 +1248,9 @@ impl eframe::App for App {
                                     self.render_room_card(ui, room);
                                 },
                             );
-                            if (i + 1) % cols == 0 {
-                                ui.end_row();
-                            }
                         }
-                        ui.end_row();
                     });
+                }
                 if rooms.is_empty() {
                     if !self.rooms.is_empty() {
                         ui.add_space(12.0);
